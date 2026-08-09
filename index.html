@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Number to Letter Finder</title>
+  <!-- Tesseract.js (OCRライブラリ) -->
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: sans-serif; background: #000; color: #fff; overflow: hidden; height: 100vh; display: flex; flex-direction: column; }
+    
+    /* カメラ映像エリア: 画面全体を収めるため contain に設定 */
+    .camera-container {
+      position: relative;
+      flex: 1;
+      width: 100%;
+      background: #111;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      overflow: hidden;
+    }
+    video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain; /* 切り取らずに全体を表示 */
+    }
+    
+    /* 検索結果オーバーレイ */
+    .result-overlay {
+      position: absolute; top: 15px; left: 50%; transform: translateX(-50%);
+      background: rgba(0,0,0,0.85); border: 2px solid #0f0; border-radius: 12px;
+      padding: 10px 25px; text-align: center; min-width: 180px; z-index: 10;
+    }
+    .result-overlay .label { font-size: 13px; color: #aaa; }
+    .result-overlay .letter { font-size: 56px; font-weight: bold; color: #0f0; line-height: 1; margin-top: 4px; }
+
+    /* ステータス表示 */
+    .status { position: absolute; bottom: 8px; left: 10px; font-size: 11px; color: #0f0; background: rgba(0,0,0,0.6); padding: 3px 6px; border-radius: 4px; z-index: 10; }
+
+    /* 電卓（テンキー）UI */
+    .keypad-container { background: #1c1c1e; padding: 12px; border-top-left-radius: 16px; border-top-right-radius: 16px; z-index: 10; }
+    .display {
+      background: #000; border: 1px solid #333; border-radius: 8px; font-size: 28px;
+      text-align: right; padding: 8px 12px; margin-bottom: 10px; color: #fff; letter-spacing: 4px; height: 50px;
+    }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    button {
+      background: #3a3a3c; color: #fff; border: none; border-radius: 8px; font-size: 22px;
+      padding: 12px 0; font-weight: bold;
+    }
+    button:active { background: #555; }
+    button.btn-clear { background: #d9534f; }
+  </style>
+</head>
+<body>
+
+  <!-- カメラビュー＆結果表示 -->
+  <div class="camera-container">
+    <video id="video" autoplay playsinline muted></video>
+    <div class="result-overlay">
+      <div class="label" id="target-label">探す数字: ---</div>
+      <div class="letter" id="result-letter">-</div>
+    </div>
+    <div class="status" id="status">OCR準備中...</div>
+  </div>
+
+  <!-- 画面下部の電卓 -->
+  <div class="keypad-container">
+    <div class="display" id="calc-display">---</div>
+    <div class="grid">
+      <button onclick="pressNum('1')">1</button>
+      <button onclick="pressNum('2')">2</button>
+      <button onclick="pressNum('3')">3</button>
+      <button onclick="pressNum('4')">4</button>
+      <button onclick="pressNum('5')">5</button>
+      <button onclick="pressNum('6')">6</button>
+      <button onclick="pressNum('7')">7</button>
+      <button onclick="pressNum('8')">8</button>
+      <button onclick="pressNum('9')">9</button>
+      <button class="btn-clear" onclick="clearInput()">C</button>
+      <button onclick="pressNum('0')">0</button>
+      <button onclick="scanImage()" style="background: #0275d8;">再スキャン</button>
+    </div>
+  </div>
+
+  <script>
+    const video = document.getElementById('video');
+    const display = document.getElementById('calc-display');
+    const targetLabel = document.getElementById('target-label');
+    const resultLetter = document.getElementById('result-letter');
+    const status = document.getElementById('status');
+
+    let currentInput = "";
+    let detectedPairs = [];
+    let worker = null;
+
+    // 1. 最も広い視野角（広角/超広角）のカメラを優先取得
+    async function initCamera() {
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const videoDevices = devices.filter(d => d.kind === 'videoinput');
+        
+        // 背面カメラの中で、広角・超広角のデバイスを探す
+        let targetDeviceId = null;
+        for (const dev of videoDevices) {
+          const label = dev.label.toLowerCase();
+          if (label.includes('back') || label.includes('rear') || label.includes('0')) {
+            targetDeviceId = dev.deviceId;
+            // 「ultra wide」や「0.5x」など超広角を示すキーワードがあれば優先
+            if (label.includes('wide') || label.includes('0.5')) {
+              break;
+            }
+          }
+        }
+
+        const constraints = {
+          video: targetDeviceId 
+            ? { deviceId: { exact: targetDeviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+            : { facingMode: { exact: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+        };
+
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        video.srcObject = stream;
+      } catch (e) {
+        // フォールバック（通常バックカメラ）
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+          video.srcObject = stream;
+        } catch (err) {
+          const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+          video.srcObject = stream;
+        }
+      }
+    }
+
+    // 2. OCR初期化
+    async function initOCR() {
+      status.innerText = "OCRモデル読込中...";
+      worker = await Tesseract.createWorker('eng');
+      status.innerText = "準備完了";
+      setInterval(scanImage, 2500); // 2.5秒周期で自動スキャン
+    }
+
+    // 3. 画面解析
+    async function scanImage() {
+      if (!worker || video.readyState !== 4) return;
+      status.innerText = "解析中...";
+
+      const canvas = document.createElement('canvas');
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+      const ret = await worker.recognize(canvas);
+      const words = ret.data.words;
+
+      let numbers = [];
+      let letters = [];
+
+      words.forEach(w => {
+        const text = w.text.trim();
+        if (/^\d{3}$/.test(text)) {
+          numbers.push({ text: text, bbox: w.bbox });
+        } else if (/^[A-Z]$/i.test(text)) {
+          letters.push({ text: text.toUpperCase(), bbox: w.bbox });
+        }
+      });
+
+      detectedPairs = [];
+      numbers.forEach(num => {
+        let match = letters.find(lettr => {
+          const xDiff = Math.abs((num.bbox.x0 + num.bbox.x1)/2 - (lettr.bbox.x0 + lettr.bbox.x1)/2);
+          const yDiff = lettr.bbox.y0 - num.bbox.y1;
+          return xDiff < 50 && yDiff > -15 && yDiff < 100;
+        });
+
+        if (match) {
+          detectedPairs.push({ number: num.text, letter: match.text });
+        }
+      });
+
+      status.innerText = `検出数: ${detectedPairs.length}個`;
+      updateResult();
+    }
+
+    // 4. 電卓入力処理
+    function pressNum(num) {
+      if (currentInput.length < 3) {
+        currentInput += num;
+        display.innerText = currentInput;
+        if (currentInput.length === 3) {
+          updateResult();
+        }
+      }
+    }
+
+    function clearInput() {
+      currentInput = "";
+      display.innerText = "---";
+      targetLabel.innerText = "探す数字: ---";
+      resultLetter.innerText = "-";
+    }
+
+    // 5. 結果表示
+    function updateResult() {
+      if (currentInput.length !== 3) return;
+      targetLabel.innerText = `探す数字: ${currentInput}`;
+
+      const found = detectedPairs.find(p => p.number === currentInput);
+      if (found) {
+        resultLetter.innerText = found.letter;
+        resultLetter.style.color = "#0f0";
+      } else {
+        resultLetter.innerText = "?";
+        resultLetter.style.color = "#888";
+      }
+    }
+
+    window.onload = () => {
+      initCamera();
+      initOCR();
+    };
+  </script>
+</body>
+</html>
